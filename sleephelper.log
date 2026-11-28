@@ -1,0 +1,86 @@
+[2026-11-28 04:23:42] Network activity detected (7916.9 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 04:28:07] Network activity dropped below threshold (14.0 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 04:29:02] Network activity detected (136.6 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 04:29:22] Network activity dropped below threshold (2.3 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 04:30:06] Network activity detected (612.3 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 04:30:28] Network activity dropped below threshold (2.4 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 05:10:44] Network activity detected (326.3 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 05:13:04] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 05:13:15] User activity detected (screensaver). Resetting idle timers.
+[2026-11-28 05:15:25] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 05:15:26] User activity detected (screensaver). Resetting idle timers.
+[2026-11-28 05:17:48] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 05:17:49] User activity detected (screensaver). Resetting idle timers.
+[2026-11-28 05:20:29] Network activity dropped below threshold (95.2 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 05:22:14] Network activity detected (3108.6 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 05:30:19] Network activity dropped below threshold (2.2 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 05:43:29] Network activity detected (501.9 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 05:43:49] Network activity dropped below threshold (0.8 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 05:46:29] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 05:47:29] User activity detected (screensaver). Resetting idle timers.
+[2026-11-28 05:51:07] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 05:54:07] Machine idle for 5 minutes. Turning off display...
+[2026-11-28 05:54:07] Workstation locked.
+[2026-11-28 05:54:07] Display turned off.
+[2026-11-28 06:14:27] Time jump detected (woke from sleep/hibernate). Resetting idle timers to prevent race condition.
+[2026-11-28 06:19:27] Network activity detected (311.7 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 06:20:47] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 06:20:49] User activity detected (screensaver). Resetting idle timers.
+[2026-11-28 06:24:54] Machine idle for 2 minutes. Activating custom black screensaver...
+[2026-11-28 06:24:57] User activity detected (screensaver). Resetting idle timers.
+[2026-11-28 06:25:48] Network activity dropped below threshold (85.5 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 06:25:50] Network activity detected (585.9 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 06:25:58] Settings saved to config.json
+[2026-11-28 06:27:03] Network activity dropped below threshold (7.6 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:05:10] Network activity detected (519.0 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:05:18] Network activity dropped below threshold (88.9 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:05:24] Network activity detected (112.6 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:05:28] Network activity dropped below threshold (13.8 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:05:30] Network activity detected (112.1 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:06:14] Network activity dropped below threshold (16.9 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:06:16] Network activity detected (116.8 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:06:20] Network activity dropped below threshold (26.1 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:06:26] Network activity detected (125.0 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:06:34] Network activity dropped below threshold (34.0 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:06:40] Network activity detected (101.3 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:06:50] Network activity dropped below threshold (8.8 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:09:36] Network activity detected (608.3 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:09:40] Network activity dropped below threshold (5.5 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:09:50] Network activity detected (27638.6 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:09:54] Network activity dropped below threshold (10.9 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:10:32] Network activity detected (105.4 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:10:36] Network activity dropped below threshold (9.2 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:10:56] Network activity detected (461.3 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:11:00] Network activity dropped below threshold (5.6 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:11:24] Network activity detected (168.5 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:16:27] Network activity dropped below threshold (93.3 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:16:31] Network activity detected (114.2 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:16:37] Network activity dropped below threshold (54.4 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:16:43] Network activity detected (129.3 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:19:57] Network activity dropped below threshold (63.2 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:20:08] Network activity detected (157.0 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:20:16] Network activity dropped below threshold (52.1 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:20:32] Network activity detected (100.8 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:20:36] Network activity dropped below threshold (57.4 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:20:44] Network activity detected (158.4 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:20:50] Network activity dropped below threshold (56.3 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:20:56] Network activity detected (114.5 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:21:00] Network activity dropped below threshold (53.0 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:21:26] Network activity detected (136.5 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:21:32] Network activity dropped below threshold (51.6 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 07:21:38] Settings saved to config.json
+[2026-11-28 07:22:33] Network activity detected (5925.1 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 07:27:43] Network activity dropped below threshold (9.7 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 08:10:00] Network activity detected (7058.2 KB/s >= 100 KB/s). Keeping system awake.
+[2026-11-28 08:17:30] Network activity dropped below threshold (4.8 KB/s < 100 KB/s). Sleep prevention cleared.
+[2026-11-28 08:50:30] Machine idle for 5 minutes. Activating custom black screensaver...
+[2026-11-28 08:55:30] Machine idle for 10 minutes. Turning off display...
+[2026-11-28 08:55:30] Workstation locked.
+[2026-11-28 08:55:30] Display turned off.
+[2026-11-28 09:15:03] Time jump detected (woke from sleep/hibernate). Resetting idle timers to prevent race condition.
+[2026-11-28 09:41:02] Machine idle for 5 minutes. Activating custom black screensaver...
+[2026-11-28 09:46:02] Machine idle for 10 minutes. Turning off display...
+[2026-11-28 09:46:02] Workstation locked.
+[2026-11-28 09:46:02] Display turned off.
+[2026-11-28 09:50:07] Time jump detected (woke from sleep/hibernate). Resetting idle timers to prevent race condition.
+[2026-11-28 09:51:45] Time jump detected (woke from sleep/hibernate). Resetting idle timers to prevent race condition.

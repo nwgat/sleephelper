@@ -1,0 +1,17 @@
+{
+  "enable_delay": 0,
+  "lid_hibernate_delay": 0,
+  "lid_display_delay": -1,
+  "idle_screensaver_delay": 5,
+  "idle_display_delay": 10,
+  "idle_hibernate_delay": 30,
+  "idle_plugged_screensaver_delay": 5,
+  "idle_plugged_display_delay": 10,
+  "idle_plugged_hibernate_delay": -1,
+  "wifi_device_id": "VEN_14C3\u0026DEV_0616",
+  "bt_device_id": "VID_0489\u0026PID_E0F5",
+  "lock_on_display_off": true,
+  "prevent_sleep_on_network": true,
+  "network_threshold_kbps": 100,
+  "delay_lid_hibernate_on_network": true
+}
