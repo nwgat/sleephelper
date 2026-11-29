@@ -11,14 +11,15 @@ A lightweight, pure-Go Windows system tray utility for laptops that manages lid-
   3. **Hibernate** — Disables configured Wi-Fi/Bluetooth adapters and hibernates via `shutdown.exe /h`.
 - **Wi-Fi & Bluetooth Radio Toggling** — Automatically disables your selected Wi-Fi and Bluetooth PnP devices before hibernating and re-enables them on lid open or resume (with an optional wake delay).
 - **Network-Aware Sleep Prevention** — Monitors combined physical RX + TX throughput via `iphlpapi.dll` (`GetIfTable2`, excluding loopback and filter interfaces) to keep Windows awake (`SetThreadExecutionState`) and defer idle hibernation—and optionally lid-close hibernation—while active transfers exceed a configurable KB/s threshold.
+- **GPU 3D / Video Decode & Fullscreen D3D Detection** — Monitors Windows GPU Engine performance counters (`pdh.dll` `\GPU Engine(*)\Utilization Percentage` for `3D` and `VideoDecode`/`VideoCodec` engines) plus exclusive fullscreen Direct3D state (`SHQueryUserNotificationState`) to defer screensaver, display off, and hibernation while gaming, watching hardware-decoded video, or using streaming clients like Steam Remote Play.
 - **Low Overhead & Battery Friendly** —
   - Enables Windows Efficiency Mode (EcoQoS) via `SetProcessInformation`.
   - Uses an adaptive sleep loop that wakes only when needed.
   - Arms Raw Input (mouse & keyboard) only after 15 seconds of inactivity (0 Hz overhead during active use) and disarms immediately on activity.
-  - Keeps network polling dormant while you are actively using the PC.
+  - Keeps network and GPU polling dormant while you are actively using the PC.
 - **Native Win32 Tray & Settings UI** —
   - Light/dark-mode crescent moon tray icon generated in pure Go.
-  - DPI-aware native Win32 Settings window with live network throughput status, automatic Wi-Fi/Bluetooth adapter discovery, and a Windows login startup toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+  - DPI-aware native Win32 Settings window with live network and GPU status, automatic Wi-Fi/Bluetooth adapter discovery, and a Windows login startup toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
 
 ## Requirements
 
@@ -54,7 +55,7 @@ go test -v ./...
 ## Usage
 
 1. Run `sleephelper.exe` (elevated as Administrator if you use automatic Wi-Fi/Bluetooth toggling).
-2. Click the crescent moon icon in the system tray—or right-click and choose **Settings**—to select your Wi-Fi/Bluetooth adapters, set timers, configure network thresholds, and optionally enable **Start Sleep Helper on Windows login**.
+2. Click the crescent moon icon in the system tray—or right-click and choose **Settings**—to select your Wi-Fi/Bluetooth adapters, set timers, configure network/GPU thresholds, and optionally enable **Start Sleep Helper on Windows login**.
 3. Right-click the tray icon and choose **Open Log** to view `sleephelper.log` in Notepad, or **Quit** to exit.
 
 > **Tip:** If you want Sleep Helper to control lid-close and idle hibernation, set Windows' built-in **"When I close the lid"** action to **Do nothing** so Windows does not suspend before Sleep Helper runs its sequence.
@@ -80,6 +81,8 @@ Settings are saved to `config.json` in the same working directory as `sleephelpe
 | `prevent_sleep_on_network` | `bool` | `true` | Keep the system awake and defer idle hibernation while network throughput meets or exceeds `network_threshold_kbps`. |
 | `network_threshold_kbps` | `int` (KB/s) | `50` | Combined physical download + upload threshold in KB/s for network activity detection. |
 | `delay_lid_hibernate_on_network` | `bool` | `false` | Wait for network traffic to drop below `network_threshold_kbps` (and remain idle for 30s) before hibernating on lid close. |
+| `prevent_sleep_on_gpu` | `bool` | `true` | Keep the display and system awake and defer screensaver, display off, and hibernation during GPU 3D / Video Decode or exclusive fullscreen D3D activity. |
+| `gpu_threshold_percent` | `int` (%) | `5` | GPU 3D or Video Decode utilization percentage threshold (`0` disables threshold check, leaving only fullscreen D3D detection). |
 
 ## Logging
 
