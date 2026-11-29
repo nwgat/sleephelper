@@ -81,7 +81,7 @@ Settings are saved to `config.json` in the same working directory as `sleephelpe
 | `prevent_sleep_on_network` | `bool` | `true` | Keep the system awake and defer idle hibernation while network throughput meets or exceeds `network_threshold_kbps`. |
 | `network_threshold_kbps` | `int` (KB/s) | `50` | Combined physical download + upload threshold in KB/s for network activity detection. |
 | `delay_lid_hibernate_on_network` | `bool` | `false` | Wait for network traffic to drop below `network_threshold_kbps` (and remain idle for 30s) before hibernating on lid close. |
-| `prevent_sleep_on_gpu` | `bool` | `true` | Keep the display and system awake and defer screensaver, display off, and hibernation during GPU 3D / Video Decode or exclusive fullscreen D3D activity. |
+| `prevent_sleep_on_gpu` | `bool` | `true` | Keep the display and system awake and defer screensaver, display off, and hibernation (both idle and lid-close) during GPU 3D / Video Decode or exclusive fullscreen D3D activity. |
 | `gpu_threshold_percent` | `int` (%) | `5` | GPU 3D or Video Decode utilization percentage threshold (`0` disables threshold check, leaving only fullscreen D3D detection). |
 
 ## Logging

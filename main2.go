@@ -456,6 +456,7 @@ var (
 	idleDisplayTriggered          bool      = false
 	idleHibernateTriggered        bool      = false
 	idleScreensaverDeferredLogged bool      = false
+	idleDisplayDeferredLogged     bool      = false
 	idleHibernateDeferredLogged   bool      = false
 	idleLock                      sync.Mutex
 
@@ -469,12 +470,14 @@ var (
 	lidWaitingForNet    bool    = false
 
 	// GPU 3D / Video Decode activity state
-	gpuLock           sync.Mutex
-	lastGPUActivity   time.Time = time.Now()
-	currentGPU3DPct   float64   = 0
-	currentGPUVidPct  float64   = 0
-	gpuActiveNow      bool      = false
-	gpuResetRequested bool      = false
+	gpuLock               sync.Mutex
+	lastGPUActivity       time.Time
+	lastGPUSampleTime     time.Time
+	currentGPU3DPct       float64 = 0
+	currentGPUVidPct      float64 = 0
+	gpuActiveNow          bool    = false
+	gpuResetRequested     bool    = false
+	lidWaitingForGPUCount int     = 0
 
 	// Event-driven wakeup channel for adaptive idle monitor
 	monitorWakeCh = make(chan struct{}, 1)
@@ -935,7 +938,8 @@ func isFullscreenD3DActive() bool {
 func requestGPUTrackerReset() {
 	gpuLock.Lock()
 	gpuResetRequested = true
-	lastGPUActivity = time.Now()
+	lastGPUActivity = time.Time{}
+	lastGPUSampleTime = time.Time{}
 	gpuActiveNow = false
 	gpuLock.Unlock()
 }
@@ -944,6 +948,95 @@ func getGPUSnapshot() (pct3D float64, pctVidDec float64, active bool, lastActive
 	gpuLock.Lock()
 	defer gpuLock.Unlock()
 	return currentGPU3DPct, currentGPUVidPct, gpuActiveNow, lastGPUActivity
+}
+
+// waitForGPUIdle delays lid-close display off / hibernation while GPU 3D, Video Decode,
+// or exclusive fullscreen D3D is active. Returns false if ctx was cancelled (e.g. lid reopened).
+func waitForGPUIdle(ctx context.Context, actionName string) bool {
+	configLock.RLock()
+	preventGPUInit := cfg.PreventSleepOnGPU
+	thresholdInit := cfg.GPUThresholdPct
+	configLock.RUnlock()
+
+	if !preventGPUInit {
+		return ctx.Err() == nil
+	}
+
+	gpuLock.Lock()
+	lidWaitingForGPUCount++
+	staleSample := lastGPUSampleTime.IsZero() || time.Since(lastGPUSampleTime) > 15*time.Second
+	gpuLock.Unlock()
+	wakeIdleMonitor()
+
+	defer func() {
+		gpuLock.Lock()
+		if lidWaitingForGPUCount > 0 {
+			lidWaitingForGPUCount--
+		}
+		gpuLock.Unlock()
+		wakeIdleMonitor()
+	}()
+
+	// If GPU sampling was dormant while user was active, take a fresh 2s reading first.
+	if staleSample {
+		lidGPU := newGPUTracker()
+		defer lidGPU.Close()
+		lidGPU.Sample()
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return false
+		}
+		d3dFull := isFullscreenD3DActive()
+		fresh3D, freshVid, ok := lidGPU.Sample()
+		if ok || d3dFull {
+			now := time.Now()
+			above := d3dFull || (thresholdInit > 0 && (fresh3D >= float64(thresholdInit) || freshVid >= float64(thresholdInit)))
+			gpuLock.Lock()
+			if ok {
+				currentGPU3DPct = fresh3D
+				currentGPUVidPct = freshVid
+			}
+			lastGPUSampleTime = now
+			if above {
+				lastGPUActivity = now
+				gpuActiveNow = true
+			}
+			gpuLock.Unlock()
+		}
+	}
+
+	waitedForGPU := false
+	for {
+		configLock.RLock()
+		preventGPU := cfg.PreventSleepOnGPU
+		threshold := cfg.GPUThresholdPct
+		configLock.RUnlock()
+
+		if !preventGPU {
+			return ctx.Err() == nil
+		}
+
+		pct3D, pctVid, active, lastAct := getGPUSnapshot()
+		if !active && (lastAct.IsZero() || time.Since(lastAct) >= 30*time.Second) {
+			if waitedForGPU {
+				logMsg("GPU idle after lid close (3D: %.1f%%, VideoDecode: %.1f%%). Proceeding with %s.", pct3D, pctVid, actionName)
+			}
+			return ctx.Err() == nil
+		}
+
+		if !waitedForGPU {
+			waitedForGPU = true
+			logMsg("Lid %s delayed due to GPU activity (3D: %.1f%%, VideoDecode: %.1f%%, threshold: %d%%). Waiting for GPU to become idle...",
+				actionName, pct3D, pctVid, threshold)
+		}
+
+		select {
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+			return false
+		}
+	}
 }
 
 // --- Device Discovery Helpers ---
@@ -1170,6 +1263,7 @@ func recordUserActivity(source string) {
 	}
 	lastRealInput = now
 	idleScreensaverDeferredLogged = false
+	idleDisplayDeferredLogged = false
 	idleHibernateDeferredLogged = false
 	wasTriggered := idleScreensaverTriggered || idleDisplayTriggered || idleHibernateTriggered
 	if wasTriggered {
@@ -1383,6 +1477,7 @@ func startIdleMonitor() {
 			idleDisplayTriggered = false
 			idleHibernateTriggered = false
 			idleScreensaverDeferredLogged = false
+			idleDisplayDeferredLogged = false
 			idleHibernateDeferredLogged = false
 			idleLock.Unlock()
 
@@ -1408,7 +1503,8 @@ func startIdleMonitor() {
 			gpu3DPct = 0
 			gpuVidPct = 0
 			gpuLock.Lock()
-			lastGPUActivity = now
+			lastGPUActivity = time.Time{}
+			lastGPUSampleTime = time.Time{}
 			currentGPU3DPct = 0
 			currentGPUVidPct = 0
 			gpuActiveNow = false
@@ -1453,6 +1549,7 @@ func startIdleMonitor() {
 		gpuLock.Lock()
 		gpuResetReq := gpuResetRequested
 		gpuResetRequested = false
+		lidWaitGPU := lidWaitingForGPUCount > 0
 		gpuLock.Unlock()
 		if gpuResetReq {
 			gpuMon.Reset()
@@ -1516,6 +1613,7 @@ func startIdleMonitor() {
 		dispTriggered := idleDisplayTriggered
 		hibTriggered := idleHibernateTriggered
 		ssDeferredLogged := idleScreensaverDeferredLogged
+		dispDeferredLogged := idleDisplayDeferredLogged
 		deferredLogged := idleHibernateDeferredLogged
 		timeSinceWake := time.Since(lastWakeTime)
 		actualIdle := time.Since(lastRealInput)
@@ -1599,12 +1697,14 @@ func startIdleMonitor() {
 		}
 
 		// --- On-Demand GPU 3D / Video Decode & Fullscreen D3D Sampling ---
-		needGPUMonitoring := settingsOpen || gpuActive ||
+		needGPUMonitoring := settingsOpen || lidWaitGPU || gpuActive ||
 			(preventGPU && actualIdle >= gpuMonitorAfter)
 
 		gpuPeriod := gpuSampleInterval
 		if settingsOpen {
 			gpuPeriod = 2 * time.Second
+		} else if lidWaitGPU {
+			gpuPeriod = 5 * time.Second
 		}
 
 		if needGPUMonitoring {
@@ -1634,6 +1734,7 @@ func startIdleMonitor() {
 					gpuLock.Lock()
 					currentGPU3DPct = gpu3DPct
 					currentGPUVidPct = gpuVidPct
+					lastGPUSampleTime = now
 					if above {
 						lastGPUActivity = now
 					}
@@ -1684,13 +1785,21 @@ func startIdleMonitor() {
 		lastGPUAct := lastGPUActivity
 		gpuLock.Unlock()
 
-		if anyIdleTimer {
-			gpuIdleMins := time.Since(lastGPUAct).Minutes()
+		gpuBlockedFor := func(delayMins int) bool {
+			if !preventGPU {
+				return false
+			}
+			if gpuActive {
+				return true
+			}
+			return !lastGPUAct.IsZero() && time.Since(lastGPUAct).Minutes() < float64(delayMins)
+		}
 
+		if anyIdleTimer {
 			// 1. Screensaver Check (deferred during GPU 3D / Video Decode activity, e.g. games or streaming)
 			if sDelay > 0 && !ssTriggered {
 				if actualIdleMins >= float64(sDelay) && timeSinceWake.Minutes() >= float64(sDelay) {
-					if preventGPU && (gpuActive || gpuIdleMins < float64(sDelay)) {
+					if gpuBlockedFor(sDelay) {
 						if !ssDeferredLogged {
 							idleLock.Lock()
 							idleScreensaverDeferredLogged = true
@@ -1714,9 +1823,18 @@ func startIdleMonitor() {
 			// 2. Display Off Check (deferred during GPU 3D / Video Decode activity)
 			if dDelay > 0 && !dispTriggered {
 				if actualIdleMins >= float64(dDelay) && timeSinceWake.Minutes() >= float64(dDelay) {
-					if !preventGPU || (!gpuActive && gpuIdleMins >= float64(dDelay)) {
+					if gpuBlockedFor(dDelay) {
+						if !dispDeferredLogged {
+							idleLock.Lock()
+							idleDisplayDeferredLogged = true
+							idleLock.Unlock()
+							logMsg("Idle display off deferred due to GPU activity (3D: %.1f%%, VideoDecode: %.1f%%, threshold: %d%%, last active: %s ago).",
+								gpu3DPct, gpuVidPct, gpuThreshold, time.Since(lastGPUAct).Round(time.Second))
+						}
+					} else {
 						idleLock.Lock()
 						idleDisplayTriggered = true
+						idleDisplayDeferredLogged = false
 						idleLock.Unlock()
 						dispTriggered = true
 
@@ -1731,7 +1849,7 @@ func startIdleMonitor() {
 				if actualIdleMins >= float64(hDelay) && timeSinceWake.Minutes() >= float64(hDelay) {
 					netIdleMins := time.Since(lastNetAct).Minutes()
 					netBlocking := preventNet && netThreshold > 0 && (netActive || netIdleMins < float64(hDelay))
-					gpuBlocking := preventGPU && (gpuActive || gpuIdleMins < float64(hDelay))
+					gpuBlocking := gpuBlockedFor(hDelay)
 					if netBlocking || gpuBlocking {
 						if !deferredLogged {
 							idleLock.Lock()
@@ -1766,7 +1884,7 @@ func startIdleMonitor() {
 		nextSleep := 60 * time.Second
 		if settingsOpen {
 			nextSleep = 2 * time.Second
-		} else if lidWaitNet {
+		} else if lidWaitNet || lidWaitGPU {
 			nextSleep = 5 * time.Second
 		} else {
 			if anyIdleTimer {
@@ -1790,7 +1908,7 @@ func startIdleMonitor() {
 					if remWake := target - timeSinceWake; remWake > rem {
 						rem = remWake
 					}
-					if preventGPU {
+					if preventGPU && !lastGPUAct.IsZero() {
 						if remGPU := target - time.Since(lastGPUAct); remGPU > rem {
 							rem = remGPU
 						}
@@ -1987,6 +2105,9 @@ func wndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
 											return
 										}
 									}
+									if !waitForGPUIdle(c, "display off") {
+										return
+									}
 									if c.Err() == nil {
 										logMsg("Turning off display due to lid close.")
 										turnOffDisplay()
@@ -2082,6 +2203,10 @@ func wndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
 										}
 									}
 
+									if !waitForGPUIdle(c, "hibernation") {
+										return
+									}
+
 									if c.Err() == nil {
 										logMsg("Executing lid sleep sequence (disabling radios & hibernating).")
 										disableRadios()
@@ -2105,6 +2230,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
 							idleScreensaverTriggered = false
 							idleDisplayTriggered = false
 							idleScreensaverDeferredLogged = false
+							idleDisplayDeferredLogged = false
 							idleHibernateDeferredLogged = false
 							idleLock.Unlock()
 
@@ -2128,6 +2254,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
 			idleDisplayTriggered = false
 			idleHibernateTriggered = false
 			idleScreensaverDeferredLogged = false
+			idleDisplayDeferredLogged = false
 			idleHibernateDeferredLogged = false
 			idleLock.Unlock()
 
