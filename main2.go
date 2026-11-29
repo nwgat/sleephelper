@@ -159,6 +159,13 @@ const (
 	IF_FLAG_HARDWARE_INTERFACE = 0x01
 	IF_FLAG_FILTER_INTERFACE   = 0x02
 
+	// GPU Engine Performance Counters (pdh.dll) & Fullscreen D3D (shell32.dll)
+	PDH_MORE_DATA                = 0x800007D2
+	PDH_FMT_DOUBLE               = 0x00000200
+	PDH_CSTATUS_VALID_DATA       = 0x00000000
+	PDH_CSTATUS_NEW_DATA         = 0x00000001
+	QUNS_RUNNING_D3D_FULL_SCREEN = 3
+
 	// Standard Dialog IDs
 	IDOK     = 1
 	IDCANCEL = 2
@@ -170,6 +177,7 @@ const (
 	ctrlIDLock      = 121
 	ctrlIDNetIdle   = 122
 	ctrlIDNetLid    = 123
+	ctrlIDGpuIdle   = 124
 	ctrlIDOpenLog   = 130
 	ctrlIDSave      = 131
 )
@@ -180,6 +188,8 @@ var (
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	iphlpapi = syscall.NewLazyDLL("iphlpapi.dll")
+	pdh      = syscall.NewLazyDLL("pdh.dll")
+	shell32  = syscall.NewLazyDLL("shell32.dll")
 
 	registerClassEx                  = user32.NewProc("RegisterClassExW")
 	createWindowEx                   = user32.NewProc("CreateWindowExW")
@@ -230,6 +240,14 @@ var (
 
 	getIfTable2  = iphlpapi.NewProc("GetIfTable2")
 	freeMibTable = iphlpapi.NewProc("FreeMibTable")
+
+	pdhOpenQuery                = pdh.NewProc("PdhOpenQueryW")
+	pdhAddEnglishCounter        = pdh.NewProc("PdhAddEnglishCounterW")
+	pdhCollectQueryData         = pdh.NewProc("PdhCollectQueryData")
+	pdhGetFormattedCounterArray = pdh.NewProc("PdhGetFormattedCounterArrayW")
+	pdhCloseQuery               = pdh.NewProc("PdhCloseQuery")
+
+	shQueryUserNotificationState = shell32.NewProc("SHQueryUserNotificationState")
 )
 
 // --- Win32 Structs ---
@@ -374,6 +392,19 @@ type MIB_IF_TABLE2 struct {
 	Table      [1]MIB_IF_ROW2
 }
 
+// PDH_FMT_COUNTERVALUE matches Windows pdh.h (16 bytes on amd64).
+type PDH_FMT_COUNTERVALUE struct {
+	CStatus     uint32
+	_           uint32
+	DoubleValue float64
+}
+
+// PDH_FMT_COUNTERVALUE_ITEM_W matches Windows pdh.h (24 bytes on amd64).
+type PDH_FMT_COUNTERVALUE_ITEM_W struct {
+	SzName   *uint16
+	FmtValue PDH_FMT_COUNTERVALUE
+}
+
 var GUID_LIDSWITCH_STATE_CHANGE = syscall.GUID{
 	Data1: 0xBA3E0F4D,
 	Data2: 0xB817,
@@ -398,6 +429,8 @@ type Config struct {
 	PreventSleepOnNetwork       bool   `json:"prevent_sleep_on_network"`
 	NetworkThresholdKBps        int    `json:"network_threshold_kbps"`
 	DelayLidHibernateOnNetwork  bool   `json:"delay_lid_hibernate_on_network"`
+	PreventSleepOnGPU           bool   `json:"prevent_sleep_on_gpu"`
+	GPUThresholdPct             int    `json:"gpu_threshold_percent"`
 }
 
 const configFileName = "config.json"
@@ -416,14 +449,15 @@ var (
 	cancelPendingAction context.CancelFunc
 	pendingActionLock   sync.Mutex
 
-	lastWakeTime                time.Time = time.Now()
-	lastRealInput               time.Time = time.Now()
-	ignoreInputUntil            time.Time = time.Now()
-	idleScreensaverTriggered    bool      = false
-	idleDisplayTriggered        bool      = false
-	idleHibernateTriggered      bool      = false
-	idleHibernateDeferredLogged bool      = false
-	idleLock                    sync.Mutex
+	lastWakeTime                  time.Time = time.Now()
+	lastRealInput                 time.Time = time.Now()
+	ignoreInputUntil              time.Time = time.Now()
+	idleScreensaverTriggered      bool      = false
+	idleDisplayTriggered          bool      = false
+	idleHibernateTriggered        bool      = false
+	idleScreensaverDeferredLogged bool      = false
+	idleHibernateDeferredLogged   bool      = false
+	idleLock                      sync.Mutex
 
 	// Network activity state
 	netLock             sync.Mutex
@@ -433,6 +467,14 @@ var (
 	networkActiveNow    bool    = false
 	netResetRequested   bool    = false
 	lidWaitingForNet    bool    = false
+
+	// GPU 3D / Video Decode activity state
+	gpuLock           sync.Mutex
+	lastGPUActivity   time.Time = time.Now()
+	currentGPU3DPct   float64   = 0
+	currentGPUVidPct  float64   = 0
+	gpuActiveNow      bool      = false
+	gpuResetRequested bool      = false
 
 	// Event-driven wakeup channel for adaptive idle monitor
 	monitorWakeCh = make(chan struct{}, 1)
@@ -574,6 +616,8 @@ func loadConfig() {
 		PreventSleepOnNetwork:       true,
 		NetworkThresholdKBps:        50,
 		DelayLidHibernateOnNetwork:  false,
+		PreventSleepOnGPU:           true,
+		GPUThresholdPct:             5,
 	}
 	data, err := os.ReadFile(configFileName)
 	if err == nil {
@@ -707,12 +751,199 @@ func getNetworkSnapshot() (rateKBps float64, active bool, lastActive time.Time) 
 }
 
 // Must only be called from a single OS-locked goroutine (startIdleMonitor).
-func setSystemSleepPrevented(prevent bool) {
-	if prevent {
-		setThreadExecutionState.Call(uintptr(ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
-	} else {
-		setThreadExecutionState.Call(uintptr(ES_CONTINUOUS))
+func setExecutionStateFlags(systemReq, displayReq bool) {
+	flags := uintptr(ES_CONTINUOUS)
+	if systemReq {
+		flags |= ES_SYSTEM_REQUIRED
 	}
+	if displayReq {
+		flags |= ES_DISPLAY_REQUIRED
+	}
+	setThreadExecutionState.Call(flags)
+}
+
+// --- GPU 3D & Video Decode Monitoring (Pure Go pdh.dll + shell32.dll) ---
+
+type gpuTracker struct {
+	query     syscall.Handle
+	counter   syscall.Handle
+	buf       []uint64 // 8-byte aligned buffer for PDH_FMT_COUNTERVALUE_ITEM_W array
+	hasSample bool
+	opened    bool
+}
+
+func newGPUTracker() *gpuTracker {
+	return &gpuTracker{}
+}
+
+func (gt *gpuTracker) Open() error {
+	if gt.opened {
+		return nil
+	}
+	var q syscall.Handle
+	ret, _, _ := pdhOpenQuery.Call(0, 0, uintptr(unsafe.Pointer(&q)))
+	if ret != 0 {
+		return fmt.Errorf("PdhOpenQueryW failed: 0x%x", ret)
+	}
+	path, err := syscall.UTF16PtrFromString(`\GPU Engine(*)\Utilization Percentage`)
+	if err != nil {
+		pdhCloseQuery.Call(uintptr(q))
+		return err
+	}
+	var c syscall.Handle
+	ret, _, _ = pdhAddEnglishCounter.Call(uintptr(q), uintptr(unsafe.Pointer(path)), 0, uintptr(unsafe.Pointer(&c)))
+	if ret != 0 {
+		pdhCloseQuery.Call(uintptr(q))
+		return fmt.Errorf("PdhAddEnglishCounterW failed: 0x%x", ret)
+	}
+	gt.query = q
+	gt.counter = c
+	gt.opened = true
+	gt.hasSample = false
+	return nil
+}
+
+func (gt *gpuTracker) Close() {
+	if gt.opened && gt.query != 0 {
+		pdhCloseQuery.Call(uintptr(gt.query))
+	}
+	gt.query = 0
+	gt.counter = 0
+	gt.opened = false
+	gt.hasSample = false
+}
+
+func (gt *gpuTracker) Reset() {
+	gt.Close()
+}
+
+func utf16PtrToString(p *uint16) string {
+	if p == nil {
+		return ""
+	}
+	s := unsafe.Slice(p, 512)
+	n := 0
+	for n < len(s) && s[n] != 0 {
+		n++
+	}
+	return syscall.UTF16ToString(s[:n])
+}
+
+func classifyGPUEngine(instanceName string) (is3D bool, isVideoDecode bool) {
+	lower := strings.ToLower(instanceName)
+	if strings.Contains(lower, "engtype_3d") {
+		return true, false
+	}
+	if strings.Contains(lower, "engtype_videodecode") || strings.Contains(lower, "engtype_videocodec") {
+		return false, true
+	}
+	return false, false
+}
+
+// Sample returns combined GPU 3D and Video Decode utilization percentages (0..100).
+// First call establishes PDH baseline and returns ok=false.
+func (gt *gpuTracker) Sample() (pct3D float64, pctVidDec float64, ok bool) {
+	if !gt.opened {
+		if err := gt.Open(); err != nil {
+			return 0, 0, false
+		}
+	}
+	ret, _, _ := pdhCollectQueryData.Call(uintptr(gt.query))
+	if ret != 0 {
+		gt.Close()
+		return 0, 0, false
+	}
+	if !gt.hasSample {
+		gt.hasSample = true
+		return 0, 0, false
+	}
+
+	var bufSize uint32
+	var itemCount uint32
+	for attempt := 0; attempt < 3; attempt++ {
+		var bufPtr uintptr
+		if bufSize > 0 {
+			needed := int((bufSize + 7) / 8)
+			if len(gt.buf) < needed {
+				gt.buf = make([]uint64, needed+512)
+			}
+			bufSize = uint32(len(gt.buf) * 8)
+			bufPtr = uintptr(unsafe.Pointer(&gt.buf[0]))
+		}
+		ret, _, _ = pdhGetFormattedCounterArray.Call(
+			uintptr(gt.counter),
+			PDH_FMT_DOUBLE,
+			uintptr(unsafe.Pointer(&bufSize)),
+			uintptr(unsafe.Pointer(&itemCount)),
+			bufPtr,
+		)
+		if ret == 0 {
+			break
+		}
+		if uint32(ret) == PDH_MORE_DATA && bufSize > 0 {
+			continue
+		}
+		return 0, 0, false
+	}
+	if ret != 0 {
+		return 0, 0, false
+	}
+
+	if itemCount == 0 || len(gt.buf) == 0 {
+		return 0, 0, true
+	}
+
+	items := unsafe.Slice((*PDH_FMT_COUNTERVALUE_ITEM_W)(unsafe.Pointer(&gt.buf[0])), itemCount)
+	for i := range items {
+		it := &items[i]
+		if it.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && it.FmtValue.CStatus != PDH_CSTATUS_NEW_DATA {
+			continue
+		}
+		val := it.FmtValue.DoubleValue
+		if val <= 0 || math.IsNaN(val) || math.IsInf(val, 0) {
+			continue
+		}
+		is3D, isVid := classifyGPUEngine(utf16PtrToString(it.SzName))
+		if is3D {
+			pct3D += val
+		} else if isVid {
+			pctVidDec += val
+		}
+	}
+
+	if pct3D > 100 {
+		pct3D = 100
+	}
+	if pctVidDec > 100 {
+		pctVidDec = 100
+	}
+	return pct3D, pctVidDec, true
+}
+
+func isFullscreenD3DActive() bool {
+	if err := shQueryUserNotificationState.Find(); err != nil {
+		return false
+	}
+	var state int32
+	ret, _, _ := shQueryUserNotificationState.Call(uintptr(unsafe.Pointer(&state)))
+	if ret != 0 {
+		return false
+	}
+	return state == QUNS_RUNNING_D3D_FULL_SCREEN
+}
+
+func requestGPUTrackerReset() {
+	gpuLock.Lock()
+	gpuResetRequested = true
+	lastGPUActivity = time.Now()
+	gpuActiveNow = false
+	gpuLock.Unlock()
+}
+
+func getGPUSnapshot() (pct3D float64, pctVidDec float64, active bool, lastActive time.Time) {
+	gpuLock.Lock()
+	defer gpuLock.Unlock()
+	return currentGPU3DPct, currentGPUVidPct, gpuActiveNow, lastGPUActivity
 }
 
 // --- Device Discovery Helpers ---
@@ -938,6 +1169,7 @@ func recordUserActivity(source string) {
 		return
 	}
 	lastRealInput = now
+	idleScreensaverDeferredLogged = false
 	idleHibernateDeferredLogged = false
 	wasTriggered := idleScreensaverTriggered || idleDisplayTriggered || idleHibernateTriggered
 	if wasTriggered {
@@ -1068,7 +1300,7 @@ func getOSIdleDuration() (time.Duration, uint32, bool) {
 	return time.Duration(idleMs) * time.Millisecond, lii.DwTime, true
 }
 
-// Adaptive idle & network monitor: sleeps as long as safely possible between checks
+// Adaptive idle, network & GPU monitor: sleeps as long as safely possible between checks
 // to minimize CPU wakeups and maximize laptop battery life.
 func startIdleMonitor() {
 	// Lock OS thread so SetThreadExecutionState always runs on the same Windows thread.
@@ -1080,6 +1312,9 @@ func startIdleMonitor() {
 		netMonitorAfter   = 30 * time.Second // Start GetIfTable2 sampling only after 30s idle (or when Settings is open)
 		netSampleInterval = 10 * time.Second // 10s averaging window cuts kernel MIB calls & log churn
 		netQuietSamples   = 2                // Require 2 consecutive quiet samples (20s) before clearing sleep lock
+		gpuMonitorAfter   = 30 * time.Second // Start PDH GPU sampling only after 30s idle (or when Settings is open)
+		gpuSampleInterval = 10 * time.Second // 10s PDH averaging window matches network monitor
+		gpuQuietSamples   = 2                // Require 2 consecutive quiet samples (20s) before clearing GPU lock
 		maxActiveSleep    = 30 * time.Second
 		maxIdleSleep      = 30 * time.Second
 	)
@@ -1090,6 +1325,7 @@ func startIdleMonitor() {
 	lastTickTime := time.Now()
 	plannedSleep := rawInputArmAfter
 	lastNetSample := time.Time{}
+	lastGPUSample := time.Time{}
 
 	var lastObservedInputTick uint32 = 0
 	if _, dwTime, ok := getOSIdleDuration(); ok {
@@ -1103,10 +1339,21 @@ func startIdleMonitor() {
 	}
 
 	tracker := newNetworkTracker()
-	osSleepPrevented := false
+	gpuMon := newGPUTracker()
+	defer gpuMon.Close()
+
+	osSystemPrevented := false
+	osDisplayPrevented := false
 	netActive := false
+	netActiveLogged := false
 	quietCount := 0
 	rateKBps := 0.0
+
+	gpuActive := false
+	gpuActiveLogged := false
+	gpuQuietCount := 0
+	gpu3DPct := 0.0
+	gpuVidPct := 0.0
 
 	updateRawInputArm := func(wantArmed bool) {
 		setRawInputArmed(wantArmed)
@@ -1135,12 +1382,14 @@ func startIdleMonitor() {
 			idleScreensaverTriggered = false
 			idleDisplayTriggered = false
 			idleHibernateTriggered = false
+			idleScreensaverDeferredLogged = false
 			idleHibernateDeferredLogged = false
 			idleLock.Unlock()
 
 			tracker.Reset()
 			lastNetSample = time.Time{}
 			netActive = false
+			netActiveLogged = false
 			quietCount = 0
 			rateKBps = 0
 			netLock.Lock()
@@ -1151,9 +1400,25 @@ func startIdleMonitor() {
 			netResetRequested = false
 			netLock.Unlock()
 
-			if osSleepPrevented {
-				setSystemSleepPrevented(false)
-				osSleepPrevented = false
+			gpuMon.Reset()
+			lastGPUSample = time.Time{}
+			gpuActive = false
+			gpuActiveLogged = false
+			gpuQuietCount = 0
+			gpu3DPct = 0
+			gpuVidPct = 0
+			gpuLock.Lock()
+			lastGPUActivity = now
+			currentGPU3DPct = 0
+			currentGPUVidPct = 0
+			gpuActiveNow = false
+			gpuResetRequested = false
+			gpuLock.Unlock()
+
+			if osSystemPrevented || osDisplayPrevented {
+				setExecutionStateFlags(false, false)
+				osSystemPrevented = false
+				osDisplayPrevented = false
 			}
 			updateRawInputArm(false)
 
@@ -1173,7 +1438,7 @@ func startIdleMonitor() {
 		}
 		lastTickTime = now
 
-		// Check if resume event requested a network baseline reset
+		// Check if resume event requested a network/GPU baseline reset
 		netLock.Lock()
 		resetReq := netResetRequested
 		netResetRequested = false
@@ -1183,6 +1448,16 @@ func startIdleMonitor() {
 			tracker.Reset()
 			lastNetSample = time.Time{}
 			quietCount = 0
+		}
+
+		gpuLock.Lock()
+		gpuResetReq := gpuResetRequested
+		gpuResetRequested = false
+		gpuLock.Unlock()
+		if gpuResetReq {
+			gpuMon.Reset()
+			lastGPUSample = time.Time{}
+			gpuQuietCount = 0
 		}
 
 		// Read power state & config
@@ -1201,6 +1476,8 @@ func startIdleMonitor() {
 		}
 		preventNet := cfg.PreventSleepOnNetwork
 		netThreshold := cfg.NetworkThresholdKBps
+		preventGPU := cfg.PreventSleepOnGPU
+		gpuThreshold := cfg.GPUThresholdPct
 		configLock.RUnlock()
 
 		idleLock.Lock()
@@ -1238,6 +1515,7 @@ func startIdleMonitor() {
 		ssTriggered := idleScreensaverTriggered
 		dispTriggered := idleDisplayTriggered
 		hibTriggered := idleHibernateTriggered
+		ssDeferredLogged := idleScreensaverDeferredLogged
 		deferredLogged := idleHibernateDeferredLogged
 		timeSinceWake := time.Since(lastWakeTime)
 		actualIdle := time.Since(lastRealInput)
@@ -1254,9 +1532,9 @@ func startIdleMonitor() {
 		wantRawInput := anyIdleTimer && (actualIdle >= rawInputArmAfter || ssTriggered || dispTriggered)
 		updateRawInputArm(wantRawInput)
 
-		// --- On-Demand Network Usage Sampling & OS Sleep Prevention ---
+		// --- On-Demand Network Usage Sampling ---
 		settingsOpen := isSettingsWindowOpen()
-		needNetMonitoring := settingsOpen || lidWaitNet || osSleepPrevented ||
+		needNetMonitoring := settingsOpen || lidWaitNet || netActive ||
 			(preventNet && netThreshold > 0 && actualIdle >= netMonitorAfter)
 
 		samplePeriod := netSampleInterval
@@ -1296,18 +1574,15 @@ func startIdleMonitor() {
 					netLock.Unlock()
 
 					if preventNet && netThreshold > 0 {
-						if netActive && !osSleepPrevented {
-							setSystemSleepPrevented(true)
-							osSleepPrevented = true
+						if netActive && !netActiveLogged {
+							netActiveLogged = true
 							logMsg("Network activity detected (%.1f KB/s >= %d KB/s). Keeping system awake.", rateKBps, netThreshold)
-						} else if !netActive && osSleepPrevented {
-							setSystemSleepPrevented(false)
-							osSleepPrevented = false
-							logMsg("Network activity dropped below threshold (%.1f KB/s < %d KB/s). Sleep prevention cleared.", rateKBps, netThreshold)
+						} else if !netActive && netActiveLogged {
+							netActiveLogged = false
+							logMsg("Network activity dropped below threshold (%.1f KB/s < %d KB/s). Network sleep prevention cleared.", rateKBps, netThreshold)
 						}
-					} else if osSleepPrevented {
-						setSystemSleepPrevented(false)
-						osSleepPrevented = false
+					} else if netActiveLogged {
+						netActiveLogged = false
 						logMsg("Network sleep prevention disabled. Sleep prevention cleared.")
 					}
 				}
@@ -1319,56 +1594,156 @@ func startIdleMonitor() {
 				lastNetSample = time.Time{}
 				quietCount = 0
 				netActive = false
-			}
-			if osSleepPrevented {
-				setSystemSleepPrevented(false)
-				osSleepPrevented = false
+				netActiveLogged = false
 			}
 		}
 
-		// --- Idle Stage Evaluation ---
-		if anyIdleTimer {
-			netLock.Lock()
-			lastNetAct := lastNetworkActivity
-			netLock.Unlock()
+		// --- On-Demand GPU 3D / Video Decode & Fullscreen D3D Sampling ---
+		needGPUMonitoring := settingsOpen || gpuActive ||
+			(preventGPU && actualIdle >= gpuMonitorAfter)
 
-			// 1. Screensaver Check (still runs during network transfers to protect screen)
+		gpuPeriod := gpuSampleInterval
+		if settingsOpen {
+			gpuPeriod = 2 * time.Second
+		}
+
+		if needGPUMonitoring {
+			if lastGPUSample.IsZero() || now.Sub(lastGPUSample) >= gpuPeriod {
+				lastGPUSample = now
+				d3dFull := isFullscreenD3DActive()
+				sampled3D, sampledVid, sampleOK := gpuMon.Sample()
+				if sampleOK || d3dFull {
+					if sampleOK {
+						gpu3DPct = sampled3D
+						gpuVidPct = sampledVid
+					}
+					above := preventGPU && (d3dFull || (gpuThreshold > 0 && (gpu3DPct >= float64(gpuThreshold) || gpuVidPct >= float64(gpuThreshold))))
+					if above {
+						gpuActive = true
+						gpuQuietCount = 0
+					} else if gpuActive {
+						gpuQuietCount++
+						// Hysteresis: require consecutive quiet samples before clearing GPU lock
+						if gpuQuietCount >= gpuQuietSamples || !preventGPU {
+							gpuActive = false
+						}
+					} else {
+						gpuActive = false
+					}
+
+					gpuLock.Lock()
+					currentGPU3DPct = gpu3DPct
+					currentGPUVidPct = gpuVidPct
+					if above {
+						lastGPUActivity = now
+					}
+					gpuActiveNow = gpuActive
+					gpuLock.Unlock()
+
+					if preventGPU {
+						if gpuActive && !gpuActiveLogged {
+							gpuActiveLogged = true
+							logMsg("GPU activity detected (3D: %.1f%%, VideoDecode: %.1f%%, FullscreenD3D: %v, threshold: %d%%). Keeping display & system awake.",
+								gpu3DPct, gpuVidPct, d3dFull, gpuThreshold)
+						} else if !gpuActive && gpuActiveLogged {
+							gpuActiveLogged = false
+							logMsg("GPU activity dropped below threshold (3D: %.1f%%, VideoDecode: %.1f%%). Display/sleep prevention cleared.",
+								gpu3DPct, gpuVidPct)
+						}
+					} else if gpuActiveLogged {
+						gpuActiveLogged = false
+						logMsg("GPU sleep prevention disabled. Display/sleep prevention cleared.")
+					}
+				}
+			}
+		} else {
+			// User is actively using the PC and Settings is closed: keep PDH query closed
+			if !lastGPUSample.IsZero() {
+				gpuMon.Reset()
+				lastGPUSample = time.Time{}
+				gpuQuietCount = 0
+				gpuActive = false
+				gpuActiveLogged = false
+			}
+		}
+
+		// --- Unified OS Sleep / Display Prevention (Network + GPU) ---
+		wantSystemReq := (preventNet && netThreshold > 0 && netActive) || (preventGPU && gpuActive)
+		wantDisplayReq := preventGPU && gpuActive
+		if wantSystemReq != osSystemPrevented || wantDisplayReq != osDisplayPrevented {
+			setExecutionStateFlags(wantSystemReq, wantDisplayReq)
+			osSystemPrevented = wantSystemReq
+			osDisplayPrevented = wantDisplayReq
+		}
+
+		// --- Idle Stage Evaluation ---
+		netLock.Lock()
+		lastNetAct := lastNetworkActivity
+		netLock.Unlock()
+		gpuLock.Lock()
+		lastGPUAct := lastGPUActivity
+		gpuLock.Unlock()
+
+		if anyIdleTimer {
+			gpuIdleMins := time.Since(lastGPUAct).Minutes()
+
+			// 1. Screensaver Check (deferred during GPU 3D / Video Decode activity, e.g. games or streaming)
 			if sDelay > 0 && !ssTriggered {
 				if actualIdleMins >= float64(sDelay) && timeSinceWake.Minutes() >= float64(sDelay) {
-					idleLock.Lock()
-					idleScreensaverTriggered = true
-					idleLock.Unlock()
-					ssTriggered = true
+					if preventGPU && (gpuActive || gpuIdleMins < float64(sDelay)) {
+						if !ssDeferredLogged {
+							idleLock.Lock()
+							idleScreensaverDeferredLogged = true
+							idleLock.Unlock()
+							logMsg("Idle screensaver deferred due to GPU activity (3D: %.1f%%, VideoDecode: %.1f%%, threshold: %d%%, last active: %s ago).",
+								gpu3DPct, gpuVidPct, gpuThreshold, time.Since(lastGPUAct).Round(time.Second))
+						}
+					} else {
+						idleLock.Lock()
+						idleScreensaverTriggered = true
+						idleScreensaverDeferredLogged = false
+						idleLock.Unlock()
+						ssTriggered = true
 
-					logMsg("Machine idle for %d minutes. Activating custom black screensaver...", sDelay)
-					showScreensaver()
+						logMsg("Machine idle for %d minutes. Activating custom black screensaver...", sDelay)
+						showScreensaver()
+					}
 				}
 			}
 
-			// 2. Display Off Check (still runs during network transfers to save power)
+			// 2. Display Off Check (deferred during GPU 3D / Video Decode activity)
 			if dDelay > 0 && !dispTriggered {
 				if actualIdleMins >= float64(dDelay) && timeSinceWake.Minutes() >= float64(dDelay) {
-					idleLock.Lock()
-					idleDisplayTriggered = true
-					idleLock.Unlock()
-					dispTriggered = true
+					if !preventGPU || (!gpuActive && gpuIdleMins >= float64(dDelay)) {
+						idleLock.Lock()
+						idleDisplayTriggered = true
+						idleLock.Unlock()
+						dispTriggered = true
 
-					logMsg("Machine idle for %d minutes. Turning off display...", dDelay)
-					turnOffDisplay()
+						logMsg("Machine idle for %d minutes. Turning off display...", dDelay)
+						turnOffDisplay()
+					}
 				}
 			}
 
-			// 3. Hibernate Check (deferred while network is active or recently active)
+			// 3. Hibernate Check (deferred while GPU or network is active or recently active)
 			if hDelay > 0 && !hibTriggered {
 				if actualIdleMins >= float64(hDelay) && timeSinceWake.Minutes() >= float64(hDelay) {
 					netIdleMins := time.Since(lastNetAct).Minutes()
-					if preventNet && netThreshold > 0 && (netActive || netIdleMins < float64(hDelay)) {
+					netBlocking := preventNet && netThreshold > 0 && (netActive || netIdleMins < float64(hDelay))
+					gpuBlocking := preventGPU && (gpuActive || gpuIdleMins < float64(hDelay))
+					if netBlocking || gpuBlocking {
 						if !deferredLogged {
 							idleLock.Lock()
 							idleHibernateDeferredLogged = true
 							idleLock.Unlock()
-							logMsg("Idle hibernate deferred due to network activity (current: %.1f KB/s, threshold: %d KB/s, last active: %s ago).",
-								rateKBps, netThreshold, time.Since(lastNetAct).Round(time.Second))
+							if gpuBlocking {
+								logMsg("Idle hibernate deferred due to GPU activity (3D: %.1f%%, VideoDecode: %.1f%%, threshold: %d%%, last active: %s ago).",
+									gpu3DPct, gpuVidPct, gpuThreshold, time.Since(lastGPUAct).Round(time.Second))
+							} else {
+								logMsg("Idle hibernate deferred due to network activity (current: %.1f KB/s, threshold: %d KB/s, last active: %s ago).",
+									rateKBps, netThreshold, time.Since(lastNetAct).Round(time.Second))
+							}
 						}
 					} else {
 						idleLock.Lock()
@@ -1411,11 +1786,14 @@ func startIdleMonitor() {
 						return
 					}
 					target := time.Duration(delayMins) * time.Minute
-					remIdle := target - actualIdle
-					remWake := target - timeSinceWake
-					rem := remIdle
-					if remWake > rem {
+					rem := target - actualIdle
+					if remWake := target - timeSinceWake; remWake > rem {
 						rem = remWake
+					}
+					if preventGPU {
+						if remGPU := target - time.Since(lastGPUAct); remGPU > rem {
+							rem = remGPU
+						}
 					}
 					if rem < time.Second {
 						rem = time.Second
@@ -1430,7 +1808,7 @@ func startIdleMonitor() {
 			}
 
 			if preventNet && netThreshold > 0 {
-				if actualIdle < netMonitorAfter && !osSleepPrevented {
+				if actualIdle < netMonitorAfter && !netActive {
 					rem := netMonitorAfter - actualIdle
 					if rem > maxActiveSleep {
 						rem = maxActiveSleep
@@ -1441,6 +1819,22 @@ func startIdleMonitor() {
 				} else {
 					if netSampleInterval < nextSleep {
 						nextSleep = netSampleInterval
+					}
+				}
+			}
+
+			if preventGPU {
+				if actualIdle < gpuMonitorAfter && !gpuActive {
+					rem := gpuMonitorAfter - actualIdle
+					if rem > maxActiveSleep {
+						rem = maxActiveSleep
+					}
+					if rem < nextSleep {
+						nextSleep = rem
+					}
+				} else {
+					if gpuSampleInterval < nextSleep {
+						nextSleep = gpuSampleInterval
 					}
 				}
 			}
@@ -1710,6 +2104,7 @@ func wndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
 							idleLock.Lock()
 							idleScreensaverTriggered = false
 							idleDisplayTriggered = false
+							idleScreensaverDeferredLogged = false
 							idleHibernateDeferredLogged = false
 							idleLock.Unlock()
 
@@ -1732,10 +2127,12 @@ func wndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) uintptr {
 			idleScreensaverTriggered = false
 			idleDisplayTriggered = false
 			idleHibernateTriggered = false
+			idleScreensaverDeferredLogged = false
 			idleHibernateDeferredLogged = false
 			idleLock.Unlock()
 
 			requestNetworkTrackerReset()
+			requestGPUTrackerReset()
 			wakeIdleMonitor()
 
 			go hideScreensaver()
@@ -1865,10 +2262,12 @@ type settingsWindowState struct {
 	idleHibEdit      syscall.Handle
 	idlePlugHibEdit  syscall.Handle
 	netThreshEdit    syscall.Handle
+	gpuThreshEdit    syscall.Handle
 	startupCheck     syscall.Handle
 	lockCheck        syscall.Handle
 	netIdleCheck     syscall.Handle
 	netLidCheck      syscall.Handle
+	gpuIdleCheck     syscall.Handle
 	statusLabel      syscall.Handle
 
 	adaptersMu      sync.Mutex
@@ -1963,19 +2362,29 @@ func setChecked(chk syscall.Handle, checked bool) {
 }
 
 func formatSettingsStatusText() string {
-	rate, active, _ := getNetworkSnapshot()
+	rate, netAct, _ := getNetworkSnapshot()
+	gpu3D, gpuVid, gpuAct, _ := getGPUSnapshot()
 	configLock.RLock()
 	preventNet := cfg.PreventSleepOnNetwork
-	threshold := cfg.NetworkThresholdKBps
+	netThresh := cfg.NetworkThresholdKBps
+	preventGPU := cfg.PreventSleepOnGPU
 	configLock.RUnlock()
 
-	state := "Idle"
-	if !preventNet || threshold <= 0 {
-		state = "Sleep Check Off"
-	} else if active {
-		state = "Keeping Awake"
+	netState := "Idle"
+	if !preventNet || netThresh <= 0 {
+		netState = "Off"
+	} else if netAct {
+		netState = "Awake"
 	}
-	return fmt.Sprintf("Network: %.1f KB/s (%s)  |  Log: %s", rate, state, logFileName)
+
+	gpuState := "Idle"
+	if !preventGPU {
+		gpuState = "Off"
+	} else if gpuAct {
+		gpuState = "Awake"
+	}
+
+	return fmt.Sprintf("Net: %.1f KB/s (%s)  |  GPU 3D: %.0f%% Vid: %.0f%% (%s)", rate, netState, gpu3D, gpuVid, gpuState)
 }
 
 func saveSettingsFromWindow(st *settingsWindowState) {
@@ -2011,6 +2420,9 @@ func saveSettingsFromWindow(st *settingsWindowState) {
 	if val, err := strconv.Atoi(strings.TrimSpace(getControlText(st.netThreshEdit))); err == nil && val >= 0 {
 		cfg.NetworkThresholdKBps = val
 	}
+	if val, err := strconv.Atoi(strings.TrimSpace(getControlText(st.gpuThreshEdit))); err == nil && val >= 0 {
+		cfg.GPUThresholdPct = val
+	}
 
 	st.adaptersMu.Lock()
 	loaded := st.adaptersLoaded
@@ -2027,6 +2439,7 @@ func saveSettingsFromWindow(st *settingsWindowState) {
 	cfg.LockOnDisplayOff = isChecked(st.lockCheck)
 	cfg.PreventSleepOnNetwork = isChecked(st.netIdleCheck)
 	cfg.DelayLidHibernateOnNetwork = isChecked(st.netLidCheck)
+	cfg.PreventSleepOnGPU = isChecked(st.gpuIdleCheck)
 
 	configLock.Unlock()
 	saveConfig()
@@ -2273,9 +2686,10 @@ func runSettingsWindow() {
 	st.idleHibEdit = addEditRow("Idle Hibernate - Battery (min)", curCfg.IdleHibernateDelay)
 	st.idlePlugHibEdit = addEditRow("Idle Hibernate - Plugged In (min)", curCfg.IdlePluggedHibernateDelay)
 	st.netThreshEdit = addEditRow("Network Activity Threshold (KB/s)", curCfg.NetworkThresholdKBps)
+	st.gpuThreshEdit = addEditRow("GPU 3D / Video Decode Threshold (%)", curCfg.GPUThresholdPct)
 
 	y += 4
-	createCtrl(staticClass, "Note: Use -1 to disable any timer. Threshold is combined download + upload KB/s.", 0, SS_LEFT, marginX, y, clientW-2*marginX, 18, 0, st.uiFont)
+	createCtrl(staticClass, "Note: Use -1 to disable any timer. Net is RX+TX KB/s; GPU is 3D / Video Decode %.", 0, SS_LEFT, marginX, y, clientW-2*marginX, 18, 0, st.uiFont)
 	y += 24
 
 	addCheck := func(text string, id uintptr, checked bool) syscall.Handle {
@@ -2289,6 +2703,7 @@ func runSettingsWindow() {
 	st.lockCheck = addCheck("Lock workstation when display turns off", ctrlIDLock, curCfg.LockOnDisplayOff)
 	st.netIdleCheck = addCheck("Prevent idle sleep during network activity", ctrlIDNetIdle, curCfg.PreventSleepOnNetwork)
 	st.netLidCheck = addCheck("Delay lid-close hibernate during network activity", ctrlIDNetLid, curCfg.DelayLidHibernateOnNetwork)
+	st.gpuIdleCheck = addCheck("Prevent screensaver && sleep during GPU 3D / Video Decode", ctrlIDGpuIdle, curCfg.PreventSleepOnGPU)
 
 	y += 10
 	createCtrl(buttonClass, "Open Log", 0, BS_PUSHBUTTON|WS_TABSTOP, marginX, y, 120, 30, ctrlIDOpenLog, st.uiFont)

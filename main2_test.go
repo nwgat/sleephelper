@@ -138,4 +138,65 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.DelayLidHibernateOnNetwork {
 		t.Fatalf("expected DelayLidHibernateOnNetwork default false")
 	}
+	if !cfg.PreventSleepOnGPU {
+		t.Fatalf("expected PreventSleepOnGPU default true")
+	}
+	if cfg.GPUThresholdPct != 5 {
+		t.Fatalf("expected GPUThresholdPct default 5, got %d", cfg.GPUThresholdPct)
+	}
+}
+
+func TestPDHStructLayout(t *testing.T) {
+	var val PDH_FMT_COUNTERVALUE
+	var item PDH_FMT_COUNTERVALUE_ITEM_W
+	if got := unsafe.Sizeof(val); got != 16 {
+		t.Fatalf("sizeof(PDH_FMT_COUNTERVALUE) = %d, want 16", got)
+	}
+	if got := unsafe.Offsetof(val.DoubleValue); got != 8 {
+		t.Fatalf("offsetof(PDH_FMT_COUNTERVALUE.DoubleValue) = %d, want 8", got)
+	}
+	if got := unsafe.Sizeof(item); got != 24 {
+		t.Fatalf("sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) = %d, want 24", got)
+	}
+	if got := unsafe.Offsetof(item.FmtValue); got != 8 {
+		t.Fatalf("offsetof(PDH_FMT_COUNTERVALUE_ITEM_W.FmtValue) = %d, want 8", got)
+	}
+}
+
+func TestClassifyGPUEngine(t *testing.T) {
+	cases := []struct {
+		name      string
+		want3D    bool
+		wantVideo bool
+	}{
+		{"pid_1234_luid_0x00000000_0x0000E5B2_phys_0_eng_0_engtype_3D", true, false},
+		{"pid_5678_luid_0x00000000_0x0000E5B2_phys_0_eng_1_engtype_VideoDecode", false, true},
+		{"pid_5678_luid_0x00000000_0x0000E5B2_phys_0_eng_2_engtype_VideoCodec", false, true},
+		{"pid_5678_luid_0x00000000_0x0000E5B2_phys_0_eng_3_engtype_Copy", false, false},
+		{"pid_5678_luid_0x00000000_0x0000E5B2_phys_0_eng_4_engtype_VideoEncode", false, false},
+	}
+	for _, tc := range cases {
+		got3D, gotVid := classifyGPUEngine(tc.name)
+		if got3D != tc.want3D || gotVid != tc.wantVideo {
+			t.Fatalf("classifyGPUEngine(%q) = (%v, %v), want (%v, %v)", tc.name, got3D, gotVid, tc.want3D, tc.wantVideo)
+		}
+	}
+}
+
+func TestGPUTrackerSample(t *testing.T) {
+	gt := newGPUTracker()
+	defer gt.Close()
+
+	if _, _, ok := gt.Sample(); ok {
+		t.Fatalf("first Sample() should initialize PDH baseline and return ok=false")
+	}
+	time.Sleep(150 * time.Millisecond)
+	pct3D, pctVid, ok := gt.Sample()
+	if !ok {
+		t.Skip("PDH GPU Engine counter unavailable in this environment")
+	}
+	if pct3D < 0 || pct3D > 100 || pctVid < 0 || pctVid > 100 {
+		t.Fatalf("out-of-range GPU utilization: 3D=%.2f%%, VideoDecode=%.2f%%", pct3D, pctVid)
+	}
+	t.Logf("Measured GPU utilization: 3D=%.2f%%, VideoDecode=%.2f%%", pct3D, pctVid)
 }

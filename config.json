@@ -13,5 +13,7 @@
   "lock_on_display_off": true,
   "prevent_sleep_on_network": true,
   "network_threshold_kbps": 100,
-  "delay_lid_hibernate_on_network": true
+  "delay_lid_hibernate_on_network": true,
+  "prevent_sleep_on_gpu": true,
+  "gpu_threshold_percent": 5
 }
