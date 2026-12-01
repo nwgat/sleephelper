@@ -200,3 +200,37 @@ func TestGPUTrackerSample(t *testing.T) {
 	}
 	t.Logf("Measured GPU utilization: 3D=%.2f%%, VideoDecode=%.2f%%", pct3D, pctVid)
 }
+
+func TestParsePowerCfgA(t *testing.T) {
+	outBoth := `The following sleep states are available on this system:
+    Standby (S0 Low Power Idle) Network Disconnected
+    Hibernate
+
+The following sleep states are not available on this system:
+    Standby (S1)
+        The system firmware does not support this standby state.
+`
+	st := parsePowerCfgA(outBoth)
+	if !st.Checked || !st.S0NetworkDisconnected || st.S0NetworkConnected || !st.Hibernate {
+		t.Fatalf("unexpected parse result: %+v", st)
+	}
+	if got := formatPowerSleepStatesStatus(st); got != "S0 Network Disconnected: Active  |  Hibernate: Enabled" {
+		t.Fatalf("unexpected status text: %q", got)
+	}
+
+	outConnectedNoHib := `The following sleep states are available on this system:
+    Standby (S0 Low Power Idle) Network Connected
+
+The following sleep states are not available on this system:
+    Hibernate
+        Hibernation has not been enabled.
+`
+	st2 := parsePowerCfgA(outConnectedNoHib)
+	if !st2.Checked || st2.S0NetworkDisconnected || !st2.S0NetworkConnected || st2.Hibernate {
+		t.Fatalf("unexpected parse result for connected/no-hib: %+v", st2)
+	}
+	if got := formatPowerSleepStatesStatus(st2); got != "S0 Network Disconnected: Off (Connected)  |  Hibernate: Disabled" {
+		t.Fatalf("unexpected status text: %q", got)
+	}
+}
+

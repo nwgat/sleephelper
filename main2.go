@@ -81,8 +81,9 @@ const (
 	WM_MOUSEHWHEEL    = 0x020E
 	WM_APP            = 0x8000
 
-	WM_APP_ADAPTERS_LOADED = WM_APP + 1
-	WM_APP_SET_RAW_INPUT   = WM_APP + 2
+	WM_APP_ADAPTERS_LOADED     = WM_APP + 1
+	WM_APP_SET_RAW_INPUT       = WM_APP + 2
+	WM_APP_POWER_STATES_LOADED = WM_APP + 3
 
 	// Window Styles
 	WS_OVERLAPPED  = 0x00000000
@@ -178,8 +179,9 @@ const (
 	ctrlIDNetIdle   = 122
 	ctrlIDNetLid    = 123
 	ctrlIDGpuIdle   = 124
-	ctrlIDOpenLog   = 130
-	ctrlIDSave      = 131
+	ctrlIDOpenLog    = 130
+	ctrlIDSave       = 131
+	ctrlIDApplyPower = 132
 )
 
 // --- Lazy load Windows DLLs ---
@@ -202,6 +204,7 @@ var (
 	postMessage                      = user32.NewProc("PostMessageW")
 	sendMessage                      = user32.NewProc("SendMessageW")
 	showWindow                       = user32.NewProc("ShowWindow")
+	enableWindow                     = user32.NewProc("EnableWindow")
 	updateWindow                     = user32.NewProc("UpdateWindow")
 	setForegroundWindow              = user32.NewProc("SetForegroundWindow")
 	setCursor                        = user32.NewProc("SetCursor")
@@ -1381,6 +1384,113 @@ func hibernate() {
 	_ = cmd.Run()
 }
 
+// --- Windows Sleep States (powercfg /a & powercfg /h) ---
+
+const connectivityInStandbyGUID = "F15576E8-98B7-4186-B944-EAFA664402D9"
+
+type powerSleepStates struct {
+	S0NetworkDisconnected bool
+	S0NetworkConnected    bool
+	Hibernate             bool
+	Checked               bool
+	Err                   string
+}
+
+func parsePowerCfgA(output string) powerSleepStates {
+	res := powerSleepStates{Checked: true}
+	inAvailable := false
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		low := strings.ToLower(line)
+		if strings.Contains(low, "are available on this system") {
+			inAvailable = true
+			continue
+		}
+		if strings.Contains(low, "are not available on this system") {
+			break
+		}
+		if !inAvailable || line == "" {
+			continue
+		}
+		if strings.Contains(low, "standby (s0 low power idle) network disconnected") {
+			res.S0NetworkDisconnected = true
+		} else if strings.Contains(low, "standby (s0 low power idle) network connected") {
+			res.S0NetworkConnected = true
+		} else if low == "hibernate" {
+			res.Hibernate = true
+		}
+	}
+	return res
+}
+
+func formatPowerSleepStatesStatus(st powerSleepStates) string {
+	if !st.Checked {
+		return "Sleep States: Checking powercfg /a..."
+	}
+	if st.Err != "" {
+		return fmt.Sprintf("Sleep States: Error (%s)", st.Err)
+	}
+	s0Text := "S0 Network Disconnected: Not Available"
+	if st.S0NetworkDisconnected {
+		s0Text = "S0 Network Disconnected: Active"
+	} else if st.S0NetworkConnected {
+		s0Text = "S0 Network Disconnected: Off (Connected)"
+	}
+	hibText := "Hibernate: Disabled"
+	if st.Hibernate {
+		hibText = "Hibernate: Enabled"
+	}
+	return fmt.Sprintf("%s  |  %s", s0Text, hibText)
+}
+
+func queryPowerSleepStates() powerSleepStates {
+	cmd := exec.Command("powercfg", "/a")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return powerSleepStates{Checked: true, Err: err.Error()}
+	}
+	return parsePowerCfgA(string(out))
+}
+
+func runHiddenPowerCfg(args ...string) error {
+	cmd := exec.Command("powercfg", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Run()
+}
+
+func applyS0DisconnectedAndHibernate() error {
+	logMsg("Applying Standby (S0 Low Power Idle) Network Disconnected and enabling Hibernate...")
+
+	// Try direct execution first (succeeds when already running elevated).
+	err1 := runHiddenPowerCfg("/setdcvalueindex", "scheme_current", "sub_none", connectivityInStandbyGUID, "0")
+	err2 := runHiddenPowerCfg("/setacvalueindex", "scheme_current", "sub_none", connectivityInStandbyGUID, "0")
+	err3 := runHiddenPowerCfg("/setactive", "scheme_current")
+	err4 := runHiddenPowerCfg("/h", "on")
+	if err1 == nil && err2 == nil && err3 == nil && err4 == nil {
+		logMsg("Applied S0 Network Disconnected and enabled Hibernate directly.")
+		return nil
+	}
+
+	// Fall back to an elevated cmd.exe via UAC prompt so powercfg /h on can succeed.
+	cmdArgs := fmt.Sprintf(
+		`/c powercfg /setdcvalueindex scheme_current sub_none %s 0 & powercfg /setacvalueindex scheme_current sub_none %s 0 & powercfg /setactive scheme_current & powercfg /h on`,
+		connectivityInStandbyGUID, connectivityInStandbyGUID,
+	)
+	psScript := fmt.Sprintf(
+		`$p = Start-Process -FilePath 'cmd.exe' -ArgumentList '%s' -Verb RunAs -WindowStyle Hidden -PassThru -Wait; exit $p.ExitCode`,
+		cmdArgs,
+	)
+	cmd := exec.Command("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psScript)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Run(); err != nil {
+		logMsg("Failed to apply S0 Network Disconnected / Hibernate (elevated): %v", err)
+		return err
+	}
+	logMsg("Applied S0 Network Disconnected and enabled Hibernate (elevated).")
+	return nil
+}
+
 // --- Background Monitors ---
 func getOSIdleDuration() (time.Duration, uint32, bool) {
 	var lii LASTINPUTINFO
@@ -2395,12 +2505,18 @@ type settingsWindowState struct {
 	netIdleCheck     syscall.Handle
 	netLidCheck      syscall.Handle
 	gpuIdleCheck     syscall.Handle
+	powerStateLabel  syscall.Handle
+	applyPowerBtn    syscall.Handle
 	statusLabel      syscall.Handle
 
 	adaptersMu      sync.Mutex
 	adaptersLoaded  bool
 	fetchedWifiOpts []string
 	fetchedBtOpts   []string
+
+	powerStateMu  sync.Mutex
+	powerState    powerSleepStates
+	powerApplying bool
 }
 
 func showSettingsWindow() {
@@ -2599,6 +2715,22 @@ func settingsWndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) ui
 		}
 		return 0
 
+	case WM_APP_POWER_STATES_LOADED:
+		if st != nil {
+			st.powerStateMu.Lock()
+			ps := st.powerState
+			st.powerApplying = false
+			st.powerStateMu.Unlock()
+
+			if st.powerStateLabel != 0 {
+				setControlText(st.powerStateLabel, formatPowerSleepStatesStatus(ps))
+			}
+			if st.applyPowerBtn != 0 {
+				enableWindow.Call(uintptr(st.applyPowerBtn), 1)
+			}
+		}
+		return 0
+
 	case WM_TIMER:
 		if st != nil && st.statusLabel != 0 {
 			setControlText(st.statusLabel, formatSettingsStatusText())
@@ -2613,6 +2745,36 @@ func settingsWndProc(hwnd syscall.Handle, msg uint32, wparam, lparam uintptr) ui
 		case ctrlIDStartup:
 			if notifyCode == BN_CLICKED && st != nil {
 				setStartup(isChecked(st.startupCheck))
+			}
+			return 0
+
+		case ctrlIDApplyPower:
+			if notifyCode == BN_CLICKED && st != nil {
+				st.powerStateMu.Lock()
+				if st.powerApplying {
+					st.powerStateMu.Unlock()
+					return 0
+				}
+				st.powerApplying = true
+				st.powerStateMu.Unlock()
+
+				if st.applyPowerBtn != 0 {
+					enableWindow.Call(uintptr(st.applyPowerBtn), 0)
+				}
+				if st.powerStateLabel != 0 {
+					setControlText(st.powerStateLabel, "Sleep States: Applying S0 Network Disconnected & Hibernate...")
+				}
+
+				go func(targetHwnd syscall.Handle, state *settingsWindowState) {
+					_ = applyS0DisconnectedAndHibernate()
+					ps := queryPowerSleepStates()
+
+					state.powerStateMu.Lock()
+					state.powerState = ps
+					state.powerStateMu.Unlock()
+
+					postMessage.Call(uintptr(targetHwnd), WM_APP_POWER_STATES_LOADED, 0, 0)
+				}(hwnd, st)
 			}
 			return 0
 
@@ -2832,7 +2994,12 @@ func runSettingsWindow() {
 	st.netLidCheck = addCheck("Delay lid-close hibernate during network activity", ctrlIDNetLid, curCfg.DelayLidHibernateOnNetwork)
 	st.gpuIdleCheck = addCheck("Prevent screensaver && sleep during GPU 3D / Video Decode", ctrlIDGpuIdle, curCfg.PreventSleepOnGPU)
 
-	y += 10
+	y += 8
+	st.powerStateLabel = createCtrl(staticClass, "Sleep States: Checking powercfg /a...", 0, SS_LEFT|SS_CENTERIMAGE, marginX, y, clientW-2*marginX, 20, 0, st.uiFont)
+	y += 24
+	st.applyPowerBtn = createCtrl(buttonClass, "Apply S0 Network Disconnected && Enable Hibernate", 0, BS_PUSHBUTTON|WS_TABSTOP, marginX, y, clientW-2*marginX, 28, ctrlIDApplyPower, st.uiFont)
+	y += 38
+
 	createCtrl(buttonClass, "Open Log", 0, BS_PUSHBUTTON|WS_TABSTOP, marginX, y, 120, 30, ctrlIDOpenLog, st.uiFont)
 	createCtrl(buttonClass, "Save && Apply", 0, BS_DEFPUSHBUTTON|WS_TABSTOP, clientW-marginX-130, y, 130, 30, ctrlIDSave, st.uiFont)
 	y += 38
@@ -2879,6 +3046,17 @@ func runSettingsWindow() {
 		state.adaptersMu.Unlock()
 
 		postMessage.Call(uintptr(targetHwnd), WM_APP_ADAPTERS_LOADED, 0, 0)
+	}(hwnd, st)
+
+	// Query Windows sleep states (powercfg /a) in background
+	go func(targetHwnd syscall.Handle, state *settingsWindowState) {
+		ps := queryPowerSleepStates()
+
+		state.powerStateMu.Lock()
+		state.powerState = ps
+		state.powerStateMu.Unlock()
+
+		postMessage.Call(uintptr(targetHwnd), WM_APP_POWER_STATES_LOADED, 0, 0)
 	}(hwnd, st)
 
 	var m MSG
